@@ -8,6 +8,7 @@ Covers:
 - Error handling
 """
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -24,8 +25,20 @@ from api.services.configuration.registry import (
     ServiceProviders,
     ServiceType,
 )
-from api.services.pipecat.rumik_tts import RumikTTSService
-from pipecat.frames.frames import ErrorFrame, TTSAudioRawFrame
+from api.services.pipecat.rumik_tts import RumikTTSService, RumikTTSSettings
+from pipecat.frames.frames import (
+    EndFrame,
+    ErrorFrame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+    TTSAudioRawFrame,
+    TextFrame,
+)
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.runner import PipelineRunner
+from pipecat.pipeline.task import PipelineParams, PipelineTask
+from pipecat.processors.frame_processor import FrameProcessor
+from pipecat.services.tts_service import TTSService
 
 
 # ---------------------------------------------------------------------------
@@ -254,3 +267,161 @@ class TestRumikPipelineIntegration:
         assert len(frames) == 1
         assert isinstance(frames[0], ErrorFrame)
         assert "HTTP 401: Unauthorized API Key" in frames[0].error
+
+    @pytest.mark.asyncio
+    async def test_receive_loop_finally_wakes_queue_on_clean_ws_close(self):
+        mock_ws = AsyncMock()
+        # Simulate clean server-side close (async for exits without "done" or error)
+        mock_ws.__aiter__.return_value = []
+
+        service = RumikTTSService(api_key="rk_test", aiohttp_session=MagicMock())
+        service._persistent_ws = mock_ws
+        service._current_queue = asyncio.Queue()
+
+        await service._receive_loop()
+
+        assert service._persistent_ws_broken is True
+        assert await asyncio.wait_for(service._current_queue.get(), timeout=1.0) is None
+
+    @pytest.mark.asyncio
+    async def test_next_chunk_with_keepalive_times_out_and_sends_keepalive(self):
+        service = RumikTTSService(api_key="rk_test", aiohttp_session=MagicMock())
+        service._KEEPALIVE_INTERVAL_S = 0.02
+        service._CHUNK_TIMEOUT_S = 0.05
+        service.audio_context_available = MagicMock(return_value=True)
+        service.append_to_audio_context = AsyncMock()
+
+        empty_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+        with pytest.raises(TimeoutError):
+            await service._next_chunk_with_keepalive(empty_queue, "ctx-timeout")
+
+        assert service.append_to_audio_context.await_count >= 1
+        first_call_args = service.append_to_audio_context.await_args_list[0].args
+        assert first_call_args == ("ctx-timeout", TTSService._CONTEXT_KEEPALIVE)
+
+    @pytest.mark.asyncio
+    async def test_persistent_run_tts_is_non_blocking_and_delivers_in_background(self):
+        service = RumikTTSService(api_key="rk_test", aiohttp_session=MagicMock())
+        service._settings.persistent_session = True
+        service.audio_context_available = MagicMock(return_value=True)
+        service.append_to_audio_context = AsyncMock()
+        service.remove_audio_context = AsyncMock()
+        service.start_ttfb_metrics = AsyncMock()
+        service.stop_ttfb_metrics = AsyncMock()
+        service.start_tts_usage_metrics = AsyncMock()
+
+        created_tasks = []
+
+        def fake_create_task(coro, name=None):
+            t = asyncio.create_task(coro, name=name)
+            created_tasks.append(t)
+            return t
+
+        service.create_task = fake_create_task
+
+        mock_ws = AsyncMock()
+        mock_ws.closed = False
+
+        async def send_str_side_effect(payload_str):
+            # Simulate Rumik streaming binary audio then "done" asynchronously
+            await service._current_queue.put(b"chunk-1")
+            await service._current_queue.put(None)
+
+        mock_ws.send_str = AsyncMock(side_effect=send_str_side_effect)
+        service._persistent_ws = mock_ws
+        service._persistent_ws_broken = False
+
+        # run_tts must yield None immediately without blocking
+        frames = []
+        async for f in service.run_tts("Namaste!", "ctx-bg"):
+            if f is not None:
+                frames.append(f)
+        assert frames == []
+
+        service._completed_contexts.add("ctx-bg")
+        await asyncio.wait_for(service._synthesis_queue.join(), timeout=2.0)
+        await asyncio.sleep(0.01)
+
+        service.append_to_audio_context.assert_awaited()
+        delivered = [
+            call.args[1]
+            for call in service.append_to_audio_context.await_args_list
+            if isinstance(call.args[1], TTSAudioRawFrame)
+        ]
+        assert len(delivered) == 1
+        assert delivered[0].audio == b"chunk-1"
+        assert delivered[0].context_id == "ctx-bg"
+        service.remove_audio_context.assert_awaited_once_with("ctx-bg")
+
+        for t in created_tasks:
+            t.cancel()
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
+
+    @pytest.mark.asyncio
+    async def test_pipeline_heartbeat_never_blocked(self):
+        """Verify PipelineWorker heartbeat does not time out while Rumik TTS takes >1.5s."""
+        mock_ws = AsyncMock()
+        mock_ws.closed = False
+
+        service = RumikTTSService(
+            api_key="rk_test",
+            aiohttp_session=MagicMock(closed=False),
+            settings=RumikTTSSettings(model="muga", voice="siya", persistent_session=True),
+        )
+
+        async def slow_rumik_send(payload_str):
+            await asyncio.sleep(1.5)
+            await service._current_queue.put(b"\x01\x02" * 160)
+            await service._current_queue.put(None)
+
+        mock_ws.send_str = AsyncMock(side_effect=slow_rumik_send)
+        service._connect_persistent_ws = AsyncMock()
+        service._persistent_ws = mock_ws
+        service._persistent_ws_broken = False
+
+        audio_frames = []
+
+        class CaptureProcessor(FrameProcessor):
+            async def process_frame(self, frame, direction):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, TTSAudioRawFrame):
+                    audio_frames.append(frame)
+                await self.push_frame(frame, direction)
+
+        pipeline = Pipeline([service, CaptureProcessor()])
+        heartbeat_timeouts = []
+
+        task = PipelineTask(
+            pipeline,
+            params=PipelineParams(
+                enable_heartbeats=True,
+                heartbeats_period_secs=0.2,
+                heartbeats_monitor_secs=0.6,
+            ),
+        )
+
+        @task.event_handler("on_heartbeat_timeout")
+        async def on_hb(t):
+            heartbeat_timeouts.append(True)
+
+        async def drive():
+            await asyncio.sleep(0.1)
+            await task.queue_frames(
+                [
+                    LLMFullResponseStartFrame(),
+                    TextFrame("Namaste! "),
+                    TextFrame("Main Priya bol rahi hoon."),
+                    LLMFullResponseEndFrame(),
+                ]
+            )
+            await asyncio.sleep(3.5)
+            await task.queue_frames([EndFrame()])
+
+        runner = PipelineRunner(handle_sigint=False)
+        await asyncio.gather(runner.run(task), drive())
+
+        assert heartbeat_timeouts == [], f"Unexpected heartbeat timeouts: {heartbeat_timeouts}"
+        assert len(audio_frames) == 2, f"Expected 2 audio frames, got {len(audio_frames)}"
