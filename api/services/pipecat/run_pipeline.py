@@ -956,6 +956,7 @@ async def _run_pipeline_impl(
         call_dispositions=call_dispositions,
         # Voice calls hand final extraction to the completion worker after hangup.
         defer_final_extraction=True,
+        tts_config=user_config.tts if user_config else None,
     )
 
     # Create pipeline components

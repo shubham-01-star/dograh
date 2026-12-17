@@ -6022,6 +6022,8 @@ export type TelephonyConfigurationCreateRequest = {
     } & TwilioConfigurationRequest) | ({
         provider: 'vobiz';
     } & VobizConfigurationRequest) | ({
+        provider: 'voicelink';
+    } & VoiceLinkConfigurationRequest) | ({
         provider: 'vonage';
     } & VonageConfigurationRequest) | ({
         provider: 'whatsapp';
@@ -6204,6 +6206,8 @@ export type TelephonyConfigurationUpdateRequest = {
     } & TwilioConfigurationRequest) | ({
         provider: 'vobiz';
     } & VobizConfigurationRequest) | ({
+        provider: 'voicelink';
+    } & VoiceLinkConfigurationRequest) | ({
         provider: 'vonage';
     } & VonageConfigurationRequest) | ({
         provider: 'whatsapp';
@@ -7698,6 +7702,48 @@ export type VoiceInfo = {
      * Preview Url
      */
     preview_url?: string | null;
+};
+
+/**
+ * VoiceLinkConfigurationRequest
+ *
+ * Request schema for VoiceLink configuration.
+ */
+export type VoiceLinkConfigurationRequest = {
+    /**
+     * Provider
+     */
+    provider?: 'voicelink';
+    /**
+     * Client Id
+     *
+     * VoiceLink Client / Account ID
+     */
+    client_id: string;
+    /**
+     * Auth Token
+     *
+     * VoiceLink API Key or Auth Token
+     */
+    auth_token: string;
+    /**
+     * Api Base Url
+     *
+     * VoiceLink API Base URL
+     */
+    api_base_url?: string;
+    /**
+     * Bot Id
+     *
+     * VoiceLink WebSocket Bot ID configured in VoiceLink portal
+     */
+    bot_id?: string | null;
+    /**
+     * From Numbers
+     *
+     * List of VoiceLink phone numbers / DIDs
+     */
+    from_numbers?: Array<string>;
 };
 
 /**
@@ -9308,6 +9354,91 @@ export type HandleVobizHangupCallbackByWorkflowApiV1TelephonyVobizHangupCallback
 export type HandleVobizHangupCallbackByWorkflowApiV1TelephonyVobizHangupCallbackWorkflowWorkflowIdPostError = HandleVobizHangupCallbackByWorkflowApiV1TelephonyVobizHangupCallbackWorkflowWorkflowIdPostErrors[keyof HandleVobizHangupCallbackByWorkflowApiV1TelephonyVobizHangupCallbackWorkflowWorkflowIdPostErrors];
 
 export type HandleVobizHangupCallbackByWorkflowApiV1TelephonyVobizHangupCallbackWorkflowWorkflowIdPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: unknown;
+};
+
+export type HandleVoicelinkEventsApiV1TelephonyVoicelinkEventsPostData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Workflow Run Id
+         */
+        workflow_run_id?: number | null;
+    };
+    url: '/api/v1/telephony/voicelink/events';
+};
+
+export type HandleVoicelinkEventsApiV1TelephonyVoicelinkEventsPostErrors = {
+    /**
+     * Not found
+     */
+    404: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type HandleVoicelinkEventsApiV1TelephonyVoicelinkEventsPostError = HandleVoicelinkEventsApiV1TelephonyVoicelinkEventsPostErrors[keyof HandleVoicelinkEventsApiV1TelephonyVoicelinkEventsPostErrors];
+
+export type HandleVoicelinkEventsApiV1TelephonyVoicelinkEventsPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: unknown;
+};
+
+export type HandleVoicelinkEventsApiV1TelephonyVoicelinkEventsWorkflowRunIdPostData = {
+    body?: never;
+    path: {
+        /**
+         * Workflow Run Id
+         */
+        workflow_run_id: number | null;
+    };
+    query?: never;
+    url: '/api/v1/telephony/voicelink/events/{workflow_run_id}';
+};
+
+export type HandleVoicelinkEventsApiV1TelephonyVoicelinkEventsWorkflowRunIdPostErrors = {
+    /**
+     * Not found
+     */
+    404: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type HandleVoicelinkEventsApiV1TelephonyVoicelinkEventsWorkflowRunIdPostError = HandleVoicelinkEventsApiV1TelephonyVoicelinkEventsWorkflowRunIdPostErrors[keyof HandleVoicelinkEventsApiV1TelephonyVoicelinkEventsWorkflowRunIdPostErrors];
+
+export type HandleVoicelinkEventsApiV1TelephonyVoicelinkEventsWorkflowRunIdPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: unknown;
+};
+
+export type HandleVoicelinkGenericEventApiV1TelephonyVoicelinkEventPostData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/telephony/voicelink-event';
+};
+
+export type HandleVoicelinkGenericEventApiV1TelephonyVoicelinkEventPostErrors = {
+    /**
+     * Not found
+     */
+    404: unknown;
+};
+
+export type HandleVoicelinkGenericEventApiV1TelephonyVoicelinkEventPostResponses = {
     /**
      * Successful Response
      */
@@ -12272,7 +12403,7 @@ export type GetVoicesApiV1UserConfigurationsVoicesProviderGetData = {
         /**
          * Provider
          */
-        provider: 'elevenlabs' | 'deepgram' | 'sarvam' | 'cartesia' | 'dograh' | 'rime';
+        provider: 'elevenlabs' | 'deepgram' | 'sarvam' | 'cartesia' | 'dograh' | 'rime' | 'rumik';
     };
     query?: {
         /**

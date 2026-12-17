@@ -383,7 +383,7 @@ async def reactivate_api_key(
 
 
 # Voice Configuration Endpoints
-TTSProvider = Literal["elevenlabs", "deepgram", "sarvam", "cartesia", "dograh", "rime"]
+TTSProvider = Literal["elevenlabs", "deepgram", "sarvam", "cartesia", "dograh", "rime", "rumik"]
 
 
 @router.get("/configurations/voices/{provider}")
@@ -405,6 +405,23 @@ async def get_voices(
     """
     if not user.selected_organization_id:
         raise HTTPException(status_code=400, detail="No organization selected")
+    if provider == "rumik":
+        voices = [
+            VoiceInfo(voice_id="emma", name="Mulberry - Emma", gender="Female", description="Named speaker (emma)"),
+            VoiceInfo(voice_id="mia", name="Mulberry - Mia", gender="Female", description="Named speaker (mia)"),
+            VoiceInfo(voice_id="sophia", name="Mulberry - Sophia", gender="Female", description="Named speaker (sophia)"),
+            VoiceInfo(voice_id="ava", name="Mulberry - Ava", gender="Female", description="Named speaker (ava)"),
+            VoiceInfo(voice_id="ira", name="Mulberry - Ira", gender="Female", description="Named speaker (ira)"),
+            VoiceInfo(voice_id="siya", name="Mulberry - Siya", gender="Female", description="Named speaker (siya)"),
+            VoiceInfo(voice_id="aisha", name="Mulberry - Aisha", gender="Female", description="Named speaker (aisha)"),
+            VoiceInfo(voice_id="zoya", name="Mulberry - Zoya", gender="Female", description="Named speaker (zoya)"),
+            VoiceInfo(voice_id="lucas", name="Mulberry - Lucas", gender="Male", description="Named speaker (lucas)"),
+            VoiceInfo(voice_id="noah", name="Mulberry - Noah", gender="Male", description="Named speaker (noah)"),
+            VoiceInfo(voice_id="theo", name="Mulberry - Theo", gender="Male", description="Named speaker (theo)"),
+            VoiceInfo(voice_id="adam", name="Mulberry - Adam", gender="Male", description="Named speaker (adam)"),
+            VoiceInfo(voice_id="custom", name="Mulberry - Custom Voice", gender="Unspecified", description="Uses the natural-language description field to steer"),
+        ]
+        return VoicesResponse(provider="rumik", voices=voices)
     if provider != "dograh":
         if not provider_connection_uuid:
             raise HTTPException(

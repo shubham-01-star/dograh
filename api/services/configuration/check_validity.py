@@ -82,6 +82,7 @@ class UserConfigurationValidator:
             ServiceProviders.SONIOX.value: self._check_soniox_api_key,
             ServiceProviders.RIME.value: self._check_rime_api_key,
             ServiceProviders.MINIMAX.value: self._check_minimax_api_key,
+            ServiceProviders.RUMIK.value: self._check_rumik_api_key,
             ServiceProviders.SMALLEST.value: self._check_smallest_api_key,
             ServiceProviders.XAI.value: self._check_xai_api_key,
             ServiceProviders.LMNT.value: self._check_lmnt_api_key,
@@ -541,6 +542,10 @@ class UserConfigurationValidator:
         return True
 
     def _check_camb_api_key(self, model: str, api_key: str) -> bool:
+        return True
+
+    def _check_rumik_api_key(self, model: str, api_key: str) -> bool:
+        # Trust the key at save time and validate on first call
         return True
 
     def _check_speaches_api_key(self, model: str, service_config) -> bool:

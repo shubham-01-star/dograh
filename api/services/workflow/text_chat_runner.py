@@ -909,6 +909,12 @@ async def execute_text_chat_pending_turn(
             if not task.has_finished():
                 await task.cancel(reason=TEXT_CHAT_INTERNAL_CANCEL_REASON)
             await runner_task
+        except Exception:
+            logger.exception(
+                "Transportless text chat pipeline failed while closing run {}",
+                workflow_run_id,
+            )
+            raise
         finally:
             await engine.close_mcp_sessions()
             await engine.cleanup()

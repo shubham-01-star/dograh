@@ -37,3 +37,4 @@ docs/superpowers/
 /api/tests/_enterprise
 /ui/src/ee.ts
 /ui/src/enterprise/
+certs/

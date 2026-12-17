@@ -117,6 +117,7 @@ class ServiceProviders(str, Enum):
     GLADIA = "gladia"
     RIME = "rime"
     MINIMAX = "minimax"
+    RUMIK = "rumik"
     GOOGLE_VERTEX = "google_vertex"
     OPENAI_REALTIME = "openai_realtime"
     GROK_REALTIME = "grok_realtime"
@@ -178,6 +179,7 @@ class BaseServiceConfiguration(BaseModel):
         ServiceProviders.GLADIA,
         ServiceProviders.RIME,
         ServiceProviders.MINIMAX,
+        ServiceProviders.RUMIK,
         ServiceProviders.GOOGLE_VERTEX,
         ServiceProviders.OPENAI_REALTIME,
         ServiceProviders.GROK_REALTIME,
@@ -459,6 +461,12 @@ INWORLD_PROVIDER = Provider(
 SARVAM_PROVIDER = Provider("sarvam", "Sarvam")
 CAMB_PROVIDER = Provider("camb", "Camb.ai")
 RIME_PROVIDER = Provider("rime", "Rime")
+RUMIK_PROVIDER = Provider(
+    "rumik",
+    "Rumik",
+    description="Rumik.ai ultra-low-latency instruct-TTS and tone-steered TTS.",
+    provider_docs_url="https://playground.rumik.ai/docs",
+)
 SPEECHMATICS_PROVIDER = Provider("speechmatics", "Speechmatics")
 ASSEMBLYAI_PROVIDER = Provider("assemblyai", "AssemblyAI")
 GLADIA_PROVIDER = Provider("gladia", "Gladia")
@@ -2082,6 +2090,99 @@ class SpeechifyTTSConfiguration(BaseTTSConfiguration):
     )
 
 
+RUMIK_TTS_MODELS = ["muga", "mulberry"]
+RUMIK_MULBERRY_VOICES = [
+    "emma",
+    "mia",
+    "sophia",
+    "ava",
+    "ira",
+    "siya",
+    "aisha",
+    "zoya",
+    "lucas",
+    "noah",
+    "theo",
+    "adam",
+    "custom",
+]
+
+
+@register_tts(provider=RUMIK_PROVIDER)
+class RumikTTSConfiguration(BaseTTSConfiguration):
+    provider: Literal[ServiceProviders.RUMIK] = ServiceProviders.RUMIK
+    model: str = Field(
+        default="muga",
+        description="Rumik TTS model.",
+        json_schema_extra={"examples": RUMIK_TTS_MODELS},
+    )
+    voice: str | None = Field(
+        default=None,
+        description="Optional. For Mulberry: select a speaker (e.g. 'siya'). For Muga: leave blank as tone is controlled dynamically by the system prompt.",
+        json_schema_extra={
+            "hidden_for_models": ["muga"],
+            "voice_catalog": "dropdown",
+            "examples": RUMIK_MULBERRY_VOICES,
+            "allow_custom_input": True,
+        },
+    )
+    description: str | None = Field(
+        default=None,
+        description="Natural-language description to steer the voice (mulberry model only). Omit when using preset speaker.",
+        json_schema_extra={"hidden_for_models": ["muga"]},
+    )
+    speaker: str | None = Field(
+        default=None,
+        description="Preset named voice (mulberry model only).",
+        json_schema_extra={"hidden_for_models": ["muga"]},
+    )
+    inject_tts_prompt: bool = Field(
+        default=True,
+        description="Automatically inject prompt instructions for tone tagging.",
+    )
+    tts_system_prompt: str | None = Field(
+        default=None,
+        description="Custom prompt instructions to override the default ones.",
+        json_schema_extra={"multiline": True},
+    )
+    f0_up_key: int = Field(
+        default=0,
+        ge=-12,
+        le=12,
+        description="Pitch shift in semitones (mulberry with speaker voice).",
+        json_schema_extra={"hidden_for_models": ["muga"]},
+    )
+    temperature: float = Field(
+        default=0.6,
+        description="Sampling temperature. Lower is more consistent.",
+    )
+    persistent_session: bool = Field(
+        default=True,
+        description="Keep the WebSocket open for the entire call for lower latency and native barge-in.",
+    )
+    top_p: float = Field(
+        default=0.95,
+        ge=0.0,
+        le=1.0,
+        description="Nucleus sampling threshold.",
+    )
+    top_k: int = Field(
+        default=50,
+        ge=1,
+        description="Top-k sampling threshold.",
+    )
+    repetition_penalty: float = Field(
+        default=1.2,
+        ge=0.0,
+        description="Repetition penalty.",
+    )
+    max_new_tokens: int = Field(
+        default=2048,
+        ge=1,
+        description="Output length cap.",
+    )
+
+
 TTSConfig = Annotated[
     Union[
         DeepgramTTSConfiguration,
@@ -2102,6 +2203,7 @@ TTSConfig = Annotated[
         XAITTSConfiguration,
         LmntTTSConfiguration,
         SpeechifyTTSConfiguration,
+        RumikTTSConfiguration,
     ],
     Field(discriminator="provider"),
 ]

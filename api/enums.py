@@ -71,6 +71,7 @@ class WorkflowRunMode(Enum):
     TELNYX = "telnyx"
     WHATSAPP = "whatsapp"
     DIAL = "dial"
+    VOICELINK = "voicelink"
     WEBRTC = "webrtc"
     SMALLWEBRTC = "smallwebrtc"
     TEXTCHAT = "textchat"

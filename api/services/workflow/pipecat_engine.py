@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import (
     TYPE_CHECKING,
+    Any,
     Literal,
     Optional,
     Union,
@@ -157,7 +158,9 @@ class PipecatEngine:
         call_dispositions: Sequence[CallDispositionOption] | None = None,
         defer_final_extraction: bool = False,
         prompt_variables: PromptVariablesConfiguration | None = None,
+        tts_config: Any | None = None,
     ):
+        self._tts_config = tts_config
         self._call_worker = task
         self._is_realtime = is_realtime
         # LLM used for out-of-band inference (variable extraction, context
@@ -1056,6 +1059,7 @@ class PipecatEngine:
             format_prompt=format_prompt,
             has_recordings=self._has_recordings,
             prompt_variables=agent.prompt_variables,
+            tts_config=getattr(agent.user_config, "tts", None) or self._tts_config,
         )
         functions = await compose_functions_for_node(
             node=node, custom_tool_manager=manager
@@ -1115,6 +1119,8 @@ class PipecatEngine:
                     format_prompt=self._format_prompt,
                     has_recordings=self._has_recordings,
                     prompt_variables=agent.prompt_variables,
+                    tts_config=getattr(agent.user_config, "tts", None)
+                    or self._tts_config,
                 )
                 functions = await compose_functions_for_node(
                     node=target, custom_tool_manager=manager

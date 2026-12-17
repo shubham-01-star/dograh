@@ -15,6 +15,7 @@
 services:
   postgres:
     image: pgvector/pgvector:pg17
+    restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
       # Sourced from .env. Defaults to "postgres"
@@ -29,7 +30,7 @@ services:
         max-size: "10m"
         max-file: "3"
     ports:
-      - "5432:5432"
+      - "5433:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -42,6 +43,7 @@ services:
 
   redis:
     image: redis:7
+    restart: unless-stopped
     ports:
       - "6379:6379"
     command: >
@@ -61,6 +63,7 @@ services:
     # MinIO no longer publishes images.
     image: ${REGISTRY:-dograhai}/minio:2026.09.22
     container_name: minio
+    restart: unless-stopped
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: "${MINIO_ROOT_USER:-minioadmin}"
@@ -105,6 +108,7 @@ services:
   nginx:
     image: nginx:alpine
     container_name: nginx_https
+    restart: unless-stopped
     profiles: ["remote"]
     depends_on:
       dograh-init:
@@ -112,8 +116,8 @@ services:
       ui:
         condition: service_started
     ports:
-      - "80:80"
-      - "443:443"
+      - "8080:80"
+      - "8443:443"
     volumes:
       - nginx-generated:/etc/nginx/conf.d:ro
       - ./certs:/etc/nginx/certs:ro
@@ -144,6 +148,10 @@ services:
 
   api:
     image: ${REGISTRY:-dograhai}/dograh-api:latest
+    restart: unless-stopped
+    build:
+      context: .
+      dockerfile: api/Dockerfile
     environment:
       # Core application config
       ENVIRONMENT: "${ENVIRONMENT:-local}"
@@ -293,6 +301,10 @@ services:
 
   ui:
     image: ${REGISTRY:-dograhai}/dograh-ui:latest
+    restart: unless-stopped
+    build:
+      context: .
+      dockerfile: ui/Dockerfile
     environment:
       # Bind the Next.js standalone server to all interfaces
       HOSTNAME: "0.0.0.0"

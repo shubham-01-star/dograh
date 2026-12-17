@@ -18,6 +18,7 @@ from api.services.pipecat.transport_params import realtime_param_overrides
 from api.services.telephony.factory import load_credentials_for_transport
 
 from .serializers import VobizFrameSerializer
+from .strategies import VobizConferenceStrategy, VobizHangupStrategy
 
 
 async def create_transport(
@@ -55,6 +56,8 @@ async def create_transport(
         call_id=call_id,
         auth_id=auth_id,
         auth_token=auth_token,
+        transfer_strategy=VobizConferenceStrategy(),
+        hangup_strategy=VobizHangupStrategy(),
         params=VobizFrameSerializer.InputParams(
             vobiz_sample_rate=8000,
             sample_rate=audio_config.pipeline_sample_rate,

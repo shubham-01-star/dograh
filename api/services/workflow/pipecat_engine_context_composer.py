@@ -5,13 +5,18 @@ reusable functions. Defines recording response mode markers and instructions.
 """
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 if TYPE_CHECKING:
     from api.services.workflow.pipecat_engine_custom_tools import CustomToolManager
     from api.services.workflow.workflow_graph import Node, WorkflowGraph
 
 from api.schemas.workflow_configurations import PromptVariablesConfiguration
+from api.services.configuration.registry import ServiceProviders
+from api.services.pipecat.rumik_prompts import (
+    RUMIK_MUGA_SYSTEM_PROMPT,
+    RUMIK_MULBERRY_SYSTEM_PROMPT,
+)
 from api.services.workflow.pipecat_engine_custom_tools import get_function_schema
 from api.services.workflow.prompt_variables import (
     call_context_note,
@@ -69,6 +74,7 @@ def compose_system_prompt_for_node(
     format_prompt: Callable[[str], str],
     has_recordings: bool,
     prompt_variables: PromptVariablesConfiguration | None = None,
+    tts_config: Optional[Any] = None,
 ) -> ComposedNodePrompt:
     """Compose the full system prompt text for a workflow node.
 
@@ -119,6 +125,19 @@ def compose_system_prompt_for_node(
         parts.append(RECORDING_RESPONSE_MODE_INSTRUCTIONS)
     if prompt_variables and prompt_variables.mode == "call_context":
         parts.append(call_context_note(prompt_variables))
+
+    if tts_config and getattr(tts_config, "provider", None) == ServiceProviders.RUMIK.value:
+        inject_tts_prompt = getattr(tts_config, "inject_tts_prompt", False)
+        if inject_tts_prompt:
+            custom_prompt = getattr(tts_config, "tts_system_prompt", None)
+            if custom_prompt:
+                parts.append(custom_prompt)
+            else:
+                model = getattr(tts_config, "model", None)
+                if model == "muga":
+                    parts.append(RUMIK_MUGA_SYSTEM_PROMPT)
+                elif model == "mulberry":
+                    parts.append(RUMIK_MULBERRY_SYSTEM_PROMPT)
 
     return ComposedNodePrompt(
         text="\n\n".join(parts), recording_enabled=recording_enabled

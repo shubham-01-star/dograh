@@ -1278,6 +1278,28 @@ def create_tts_service(
             skip_text_types=["recording_router", "recording"],
             silence_time_s=1.0,
         )
+    elif user_config.tts.provider == ServiceProviders.RUMIK.value:
+        from api.services.pipecat.rumik_tts import RumikTTSService, RumikTTSSettings
+
+        settings = RumikTTSSettings(
+            model=user_config.tts.model,
+            voice=user_config.tts.voice,
+            description=getattr(user_config.tts, "description", None),
+            speaker=getattr(user_config.tts, "speaker", None),
+            persistent_session=getattr(user_config.tts, "persistent_session", True),
+            f0_up_key=getattr(user_config.tts, "f0_up_key", 0),
+            temperature=getattr(user_config.tts, "temperature", 0.6),
+            top_p=getattr(user_config.tts, "top_p", 0.95),
+            top_k=getattr(user_config.tts, "top_k", 50),
+            repetition_penalty=getattr(user_config.tts, "repetition_penalty", 1.2),
+            max_new_tokens=getattr(user_config.tts, "max_new_tokens", 2048),
+        )
+        return RumikTTSService(
+            api_key=user_config.tts.api_key,
+            settings=settings,
+            skip_text_types=["recording_router", "recording"],
+            silence_time_s=1.0,
+        )
     elif user_config.tts.provider == ServiceProviders.SMALLEST.value:
         language_code = getattr(user_config.tts, "language", None) or "en"
         try:
