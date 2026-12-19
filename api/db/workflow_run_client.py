@@ -297,6 +297,67 @@ class WorkflowRunClient(BaseDBClient):
             await session.commit()
             return True
 
+    async def complete_workflow_run_if_initialized(
+        self,
+        run_id: int,
+        organization_id: int,
+        *,
+        gathered_context: dict,
+        call_tags: list[str],
+        usage_info: dict,
+    ) -> bool:
+        """Close a run that never left initialized; return whether it closed.
+
+        The counterpart of ``mark_workflow_run_running``: both take the row
+        lock and only move an initialized run, so exactly one of "the pipeline
+        started" and "the call ended before it could" wins.
+        """
+        async with self.async_session() as session:
+            result = await session.execute(
+                select(WorkflowRunModel)
+                .join(WorkflowModel, WorkflowRunModel.workflow_id == WorkflowModel.id)
+                .where(
+                    WorkflowRunModel.id == run_id,
+                    WorkflowModel.organization_id == organization_id,
+                )
+                .with_for_update(of=WorkflowRunModel)
+            )
+            run = result.scalar_one_or_none()
+            if (
+                run is None
+                or run.is_completed
+                or run.state != WorkflowRunState.INITIALIZED.value
+            ):
+                return False
+            existing = run.gathered_context or {}
+            run.gathered_context = {
+                **existing,
+                **gathered_context,
+                "call_tags": append_unique_tags(existing.get("call_tags"), call_tags),
+            }
+            run.usage_info = usage_info
+            run.is_completed = True
+            run.state = WorkflowRunState.COMPLETED.value
+            await session.commit()
+            return True
+
+    async def get_workflow_run_answer_state(self, run_id: int) -> tuple | None:
+        """``(is_completed, gathered_context, logs)`` for one run, or ``None``.
+
+        A three-column read for callers that poll while a call is ringing and
+        need neither the workflow nor its owner.
+        """
+        async with self.async_session() as session:
+            result = await session.execute(
+                select(
+                    WorkflowRunModel.is_completed,
+                    WorkflowRunModel.gathered_context,
+                    WorkflowRunModel.logs,
+                ).where(WorkflowRunModel.id == run_id)
+            )
+            row = result.first()
+            return tuple(row) if row else None
+
     async def get_all_workflow_runs(self) -> list[WorkflowRunModel]:
         async with self.async_session() as session:
             result = await session.execute(select(WorkflowRunModel))
@@ -815,6 +876,38 @@ class WorkflowRunClient(BaseDBClient):
             run.gathered_context = context
             await session.commit()
             return True
+
+    async def get_billing_run_links(
+        self, organization_id: int, run_ids: set[int], plivo_call_ids: set[str]
+    ) -> list[tuple[int, int, str | None]]:
+        """Resolve one ledger page within the organization, including older Plivo charges."""
+        if not run_ids and not plivo_call_ids:
+            return []
+        call_id = WorkflowRunModel.gathered_context.op("->>", return_type=String)(
+            "call_id"
+        )
+        match = WorkflowRunModel.id.in_(run_ids)
+        if plivo_call_ids:
+            match = or_(
+                match,
+                (WorkflowRunModel.mode == WorkflowRunMode.PLIVO.value)
+                & call_id.in_(plivo_call_ids),
+            )
+        async with self.async_session() as session:
+            result = await session.execute(
+                select(
+                    WorkflowRunModel.id,
+                    WorkflowRunModel.workflow_id,
+                    call_id,
+                    WorkflowRunModel.mode,
+                )
+                .join(WorkflowRunModel.workflow)
+                .where(WorkflowModel.organization_id == organization_id, match)
+            )
+            return [
+                (rid, wid, cid if mode == WorkflowRunMode.PLIVO.value else None)
+                for rid, wid, cid, mode in result
+            ]
 
     async def get_workflow_run_by_call_id(
         self, call_id: str

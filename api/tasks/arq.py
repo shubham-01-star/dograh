@@ -25,6 +25,8 @@ from redis.connection import parse_url
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
+from api.services.observability import worker as worker_metrics
+
 parsed_url = urlparse(REDIS_URL)
 
 # Check if we're using TLS (rediss://)
@@ -77,6 +79,8 @@ from api.tasks.campaign_tasks import (
     sync_campaign_source,
 )
 from api.tasks.knowledge_base_processing import process_knowledge_base_document
+from api.tasks.managed_calls import RETRY_DELAYS, settle_managed_call
+from api.tasks.managed_rentals import sync_managed_rentals
 from api.tasks.run_integrations import run_integrations_post_workflow_run
 from api.tasks.text_chat_completion import finalize_completed_text_chat
 from api.tasks.text_chat_inactivity import (
@@ -137,6 +141,7 @@ async def startup(ctx: dict) -> None:
         await load_all_org_langfuse_credentials()
     except Exception:
         logger.exception("Failed to load org Langfuse credentials")
+    await worker_metrics.start(ctx)
     ctx["heartbeat"] = asyncio.create_task(
         _beat(HEARTBEAT_PATH, HEARTBEAT_INTERVAL_SECONDS)
     )
@@ -144,6 +149,10 @@ async def startup(ctx: dict) -> None:
 
 async def shutdown(ctx: dict) -> None:
     try:
+        try:
+            await worker_metrics.stop(ctx)
+        except Exception as exc:  # noqa: BLE001 - remaining shutdown hooks must run
+            logger.warning("ARQ metrics shutdown failed: {}", type(exc).__name__)
         sync_manager = ctx.get("worker_sync_manager")
         if sync_manager:
             await sync_manager.stop()
@@ -159,6 +168,14 @@ class WorkerSettings:
     on_startup = startup
     on_shutdown = shutdown
     functions = [
+        func(
+            settle_managed_call,
+            max_tries=len(RETRY_DELAYS) + 1,
+            timeout=60,
+            # Deduplicate in-flight jobs only. A later callback may recover
+            # a failed attempt. MPS deduplicates debits by carrier call ID.
+            keep_result=0,
+        ),
         func(process_builder_run, timeout=900),
         run_integrations_post_workflow_run,
         func(process_workflow_completion, timeout=300),
@@ -174,6 +191,7 @@ class WorkerSettings:
         finalize_completed_text_chat,
     ]
     cron_jobs = [
+        cron(sync_managed_rentals, minute=set(range(0, 60, 5)), second=45, timeout=240),
         cron(sweep_builder_runs, minute=set(range(60)), second=45, run_at_startup=True),
         cron(sweep_builder_checkpoints, hour=3, minute=20),
         cron(
@@ -202,6 +220,8 @@ class WorkerSettings:
     redis_settings = REDIS_SETTINGS
     max_jobs = 10
 
+
+worker_metrics.instrument(WorkerSettings)
 
 LOG_CONFIG = {
     "version": 1,

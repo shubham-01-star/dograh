@@ -265,6 +265,9 @@ web:
 # ARQ background workers
 # -----------------------------------------------------------------------------
 workers:
+  # Requires secrets.existingSecret with ENABLE_PROMETHEUS_METRICS="true"
+  # and a non-empty METRICS_SCRAPE_TOKEN shared with the API.
+  metricsPort: 0  # Authenticated ARQ metrics, 0 disables the listener
   replicaCount: 1
 
   resources:
@@ -625,11 +628,14 @@ autoscaling:
 # -----------------------------------------------------------------------------
 postgresql:
   # Official pgvector image = upstream Postgres + the `vector` extension the app
-  # migrations require. Keep the tag on a supported Postgres major.
+  # migrations require. Keep the tag on a supported Postgres major. The Debian
+  # release is pinned: a data volume must keep running on the OS it was
+  # created under (see "Postgres collation version mismatch" in
+  # https://docs.dograh.com/deployment/update).
   image:
     registry: docker.io
     repository: pgvector/pgvector
-    tag: pg17
+    tag: 1.0.0-pg17-bookworm
     pullPolicy: IfNotPresent
   auth:
     username: dograh    # also the initdb superuser (needed for CREATE EXTENSION)

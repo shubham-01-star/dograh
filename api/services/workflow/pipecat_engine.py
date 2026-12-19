@@ -56,6 +56,8 @@ if TYPE_CHECKING:
     from pipecat.services.openai.llm import OpenAILLMService
     from pipecat.utils.tracing.tracing_context import TracingContext
 
+    from api.schemas.ai_model_configuration import EffectiveAIModelConfiguration
+
     LLMService = Union[OpenAILLMService, AnthropicLLMService, GoogleLLMService]
 
 import asyncio
@@ -141,6 +143,8 @@ class PipecatEngine:
         workflow: WorkflowGraph,
         call_context_vars: dict,
         workflow_run_id: int | None = None,
+        on_agent_configured: Callable[["EffectiveAIModelConfiguration"], None]
+        | None = None,
         node_transition_callback: Callable[
             [str, str, str | None, str | None, bool], Awaitable[None]
         ]
@@ -161,6 +165,7 @@ class PipecatEngine:
         tts_config: Any | None = None,
     ):
         self._tts_config = tts_config
+        self._on_agent_configured = on_agent_configured
         self._call_worker = task
         self._is_realtime = is_realtime
         # LLM used for out-of-band inference (variable extraction, context
@@ -2114,6 +2119,16 @@ class PipecatEngine:
         """Frame sink that reaches the caller without passing through STT."""
         return self._transport_output.queue_frame
 
+    def _notify_agent_configured(self, config) -> None:
+        """Observe only the finalized first visit or a committed destination."""
+        if self._on_agent_configured is not None and config is not None:
+            try:
+                self._on_agent_configured(config)
+            except Exception as exc:  # noqa: BLE001 - telemetry cannot abort a handoff
+                logger.warning(
+                    "Agent configuration observer failed: {}", type(exc).__name__
+                )
+
     def finalize_initial_agent(self, user_config) -> None:
         """Bind the first visit's services once the pre-call fetch has settled.
 
@@ -2130,6 +2145,8 @@ class PipecatEngine:
         self._call_context_vars["runtime_configuration"] = dict(
             agent.runtime_configuration
         )
+
+        self._notify_agent_configured(user_config)
 
     async def start_initial_agent(self, timeout: float = 10.0) -> bool:
         """Attach and activate the agent the call starts on.
@@ -2242,6 +2259,7 @@ class PipecatEngine:
         nodes = self._gathered_context.setdefault("nodes_visited", [])
         if runtime.current_node.name not in nodes:
             nodes.append(runtime.current_node.name)
+        self._notify_agent_configured(runtime.user_config)
         logger.info(
             f"[transfer] installed {runtime.visit_id}: "
             "conversation handed over as one transcript message"

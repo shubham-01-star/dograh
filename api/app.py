@@ -25,6 +25,7 @@ if SENTRY_DSN and (
     print(f"Sentry initialized in environment: {ENVIRONMENT}")
 
 
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, FastAPI, Request
@@ -56,6 +57,16 @@ API_PREFIX = "/api/v1"
 mcp_app = mcp.http_app(path="/", stateless_http=True)
 
 
+async def _finish_pending_work() -> None:
+    from api.services.workflow.text_chat_stream import finish_streaming_text_chat_turns
+    from api.tasks.managed_calls import drain_managed_call_enqueues
+
+    # Both use the existing 20s Helm shutdown window before event delivery.
+    await asyncio.gather(
+        finish_streaming_text_chat_turns(), drain_managed_call_enqueues()
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     async with mcp_app.lifespan(app):
@@ -77,7 +88,12 @@ async def lifespan(app: FastAPI):
         await sync_manager.start()
         set_worker_sync_manager(sync_manager)
 
-        from api.services.observability import loop_exceptions, loop_lag, metrics
+        from api.services.observability import (
+            loop_exceptions,
+            loop_lag,
+            metrics,
+            mps_voice,
+        )
         from api.services.observability.call_events import (
             delivery as call_event_delivery,
         )
@@ -86,7 +102,15 @@ async def lifespan(app: FastAPI):
 
         # Event-loop lag gauge — per-pod saturation signal read off
         # /health/active-calls during autoscaling load tests.
+        mps_voice.start()
         metrics.start()
+        runtime = metrics.get_runtime()
+        if runtime is not None:
+            from api.db import db_client
+
+            database_metrics = db_client.instrument_database(
+                runtime.provider.get_meter("dograh.database")
+            )
         loop_lag.start()
         # Routes exceptions that escape tasks and timer callbacks; demotes one
         # known aioice teardown race and leaves everything else at ERROR.
@@ -96,12 +120,9 @@ async def lifespan(app: FastAPI):
             yield  # Run app
         finally:
             logger.info("Starting graceful shutdown...")
-            from api.services.workflow.text_chat_stream import (
-                finish_streaming_text_chat_turns,
-            )
-
-            await finish_streaming_text_chat_turns()
+            await _finish_pending_work()
             await call_event_delivery.shutdown()
+            await mps_voice.shutdown()
             try:
                 await sync_manager.stop()
             finally:
@@ -112,6 +133,8 @@ async def lifespan(app: FastAPI):
                         await close_prompt_cache()
                 finally:
                     await loop_lag.stop()
+                    if runtime is not None:
+                        database_metrics.close()
                     metrics.stop()
 
 
