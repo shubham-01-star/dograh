@@ -16,7 +16,7 @@ RUN apk add --no-cache python3 make g++ libc6-compat
 COPY ui/package*.json ./
 
 # Clean install with proper handling of native modules
-RUN --mount=type=cache,target=/root/.npm npm ci
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund --fetch-timeout=20000 --fetch-retries=3
 
 # Stage 2: Builder
 FROM node:22-alpine AS builder
@@ -48,8 +48,14 @@ ENV NEXT_PUBLIC_CHATWOOT_TOKEN="3fkFx2mCEjNHjM9gaNc4A82X"
 ENV BACKEND_URL="http://api:8000"
 
 # Build the application with standalone mode
-# Increase Node.js heap size to prevent out-of-memory errors during build
-ENV NODE_OPTIONS="--max-old-space-size=4096"
+# Build the application with standalone mode
+ARG NODE_MAX_OLD_SPACE_SIZE=2048
+ARG NEXT_BUILD_CPUS=1
+ARG NEXT_BUILD_LOW_MEM=0
+ENV NEXT_TELEMETRY_DISABLED=1
+ENV NEXT_BUILD_CPUS=${NEXT_BUILD_CPUS}
+ENV NEXT_BUILD_LOW_MEM=${NEXT_BUILD_LOW_MEM}
+ENV NODE_OPTIONS="--max-old-space-size=${NODE_MAX_OLD_SPACE_SIZE}"
 RUN npm run build && \
     rm -rf /tmp/* /root/.npm /root/.next/cache
 
