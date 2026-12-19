@@ -82,8 +82,14 @@ class RumikTTSService(TTSService):
     _settings: Settings
 
     _CONNECT_TIMEOUT_S = 10.0
+    _RECONNECT_TIMEOUT_S = 4.0
+    _RECONNECT_ATTEMPTS = 2
+    _RECONNECT_BACKOFF_S = 0.25
+    _CANCEL_WAIT_TIMEOUT_S = 0.75
+    _STOP_DRAIN_TIMEOUT_S = 10.0
     _CHUNK_TIMEOUT_S = 15.0
     _KEEPALIVE_INTERVAL_S = 1.5
+    _MAX_INTERRUPTED_CONTEXTS = 256
 
     def __init__(
         self,
@@ -128,6 +134,11 @@ class RumikTTSService(TTSService):
         self._receive_task: asyncio.Task | None = None
         self._current_queue: asyncio.Queue[bytes | None] | None = None
         self._persistent_ws_broken = False
+        self._persistent_ws_fatal = False
+        self._utterance_in_flight = False
+        self._pending_cancels = 0
+        self._cancelled_event = asyncio.Event()
+        self._cancelled_event.set()
         self._last_error: str | None = None
 
         # Non-blocking background synthesis queue & worker for persistent mode
@@ -136,7 +147,20 @@ class RumikTTSService(TTSService):
         self._active_synthesis_context_id: str | None = None
         self._pending_utterance_counts: dict[str, int] = {}
         self._completed_contexts: set[str] = set()
-        self._interrupted_contexts: set[str] = set()
+        self._interrupted_contexts: dict[str, None] = {}
+
+    def _mark_interrupted(self, context_id: str) -> None:
+        self._interrupted_contexts[context_id] = None
+        while len(self._interrupted_contexts) > self._MAX_INTERRUPTED_CONTEXTS:
+            oldest = next(iter(self._interrupted_contexts))
+            del self._interrupted_contexts[oldest]
+
+    @staticmethod
+    def _is_fatal_error(status_code: int | None, message: str) -> bool:
+        if status_code in (401, 402, 403):
+            return True
+        lower = message.lower()
+        return any(k in lower for k in ("credit", "balance", "quota", "payment", "unauthorized"))
 
     def can_generate_metrics(self) -> bool:
         return True
@@ -165,10 +189,14 @@ class RumikTTSService(TTSService):
                 logger.debug(f"Error closing Rumik persistent WS: {e}")
         self._persistent_ws = None
 
-    async def _connect_persistent_ws(self) -> None:
+    async def _connect_persistent_ws(self, *, timeout_s: float | None = None) -> None:
         await self._close_persistent_ws()
         self._ensure_session()
         self._persistent_ws_broken = False
+        self._persistent_ws_fatal = False
+        self._utterance_in_flight = False
+        self._pending_cancels = 0
+        self._cancelled_event.set()
         self._last_error = None
 
         url = f"{self._base_url}/v1/tts/ws-connect"
@@ -179,12 +207,15 @@ class RumikTTSService(TTSService):
         model = self._settings.model or "muga"
         payload = {"model": model, "text": "."}
         try:
-            async with asyncio.timeout(self._CONNECT_TIMEOUT_S):
+            async with asyncio.timeout(timeout_s or self._CONNECT_TIMEOUT_S):
                 async with self._session.post(url, headers=headers, json=payload) as response:
                     if response.status != 200:
                         error_text = await response.text()
                         self._last_error = f"HTTP {response.status}: {error_text}"
                         self._persistent_ws_broken = True
+                        self._persistent_ws_fatal = self._is_fatal_error(
+                            response.status, error_text
+                        )
                         logger.error(
                             f"Failed to open persistent WS: HTTP {response.status}: {error_text}"
                         )
@@ -205,10 +236,37 @@ class RumikTTSService(TTSService):
             self._last_error = str(e)
             logger.error(f"Exception connecting persistent WS: {e}")
 
+    async def _wait_for_cancel_barrier(self) -> bool:
+        """Wait for any in-flight cancel confirmation before sending the next utterance.
+
+        Returns True if clear to reuse the socket, False if it timed out and must reconnect.
+        """
+        if self._pending_cancels <= 0:
+            return True
+        try:
+            await asyncio.wait_for(
+                self._cancelled_event.wait(), timeout=self._CANCEL_WAIT_TIMEOUT_S
+            )
+            return True
+        except TimeoutError:
+            logger.warning(
+                f"Timed out waiting {self._CANCEL_WAIT_TIMEOUT_S}s for Rumik cancel ack; reopening WS"
+            )
+            self._persistent_ws_broken = True
+            await self._close_persistent_ws()
+            self._pending_cancels = 0
+            self._utterance_in_flight = False
+            self._cancelled_event.set()
+            return False
+
     async def _receive_loop(self) -> None:
         try:
             async for msg in self._persistent_ws:
                 if msg.type == aiohttp.WSMsgType.BINARY:
+                    if self._pending_cancels > 0:
+                        # Discard stale audio chunks belonging to an interrupted utterance.
+                        logger.debug("Discarding stale Rumik WS binary chunk awaiting cancel ack")
+                        continue
                     if self._current_queue is not None:
                         await self._current_queue.put(msg.data)
                     else:
@@ -218,16 +276,29 @@ class RumikTTSService(TTSService):
                         msg_json = json.loads(msg.data)
                         msg_type = msg_json.get("type")
                         if msg_type in ("done", "cancelled"):
+                            self._utterance_in_flight = False
+                            if self._pending_cancels > 0:
+                                self._pending_cancels -= 1
+                                if self._pending_cancels == 0:
+                                    self._cancelled_event.set()
+                                logger.debug(
+                                    f"Consumed stale Rumik '{msg_type}' awaiting cancel ack "
+                                    f"(remaining={self._pending_cancels})"
+                                )
+                                continue
                             if self._current_queue is not None:
                                 await self._current_queue.put(None)
                         elif msg_type == "timeout":
+                            # Idle timeout is transient; allow persistent WS reconnect on next turn.
                             logger.warning("Rumik persistent WS idle timeout")
                             self._persistent_ws_broken = True
                             break
                         elif msg_json.get("error"):
                             logger.error(f"Rumik WS error (full response): {json.dumps(msg_json)}")
+                            err_msg = _extract_rumik_error_message(msg_json)
                             self._persistent_ws_broken = True
-                            self._last_error = _extract_rumik_error_message(msg_json)
+                            self._persistent_ws_fatal = self._is_fatal_error(None, err_msg)
+                            self._last_error = err_msg
                             break
                     except Exception as e:
                         logger.error(f"Error parsing Rumik text message: {e}")
@@ -249,6 +320,9 @@ class RumikTTSService(TTSService):
             # Always mark broken and wake any active waiter so run_tts/worker never deadlocks
             # on a clean server-side WS close or unexpected disconnect.
             self._persistent_ws_broken = True
+            self._utterance_in_flight = False
+            self._pending_cancels = 0
+            self._cancelled_event.set()
             if self._current_queue is not None:
                 self._current_queue.put_nowait(None)
 
@@ -273,17 +347,20 @@ class RumikTTSService(TTSService):
         }
 
         if model == "mulberry":
-            if self._settings.description:
+            voice_str = (self._settings.voice or "").strip()
+            speaker_str = (self._settings.speaker or "").strip()
+            selected_speaker = (
+                voice_str
+                if voice_str and voice_str != "custom"
+                else (speaker_str or None)
+            )
+            if selected_speaker:
+                # Omit description when using a preset speaker (per Rumik schema contract).
+                ws_payload["speaker"] = selected_speaker
+                if self._settings.f0_up_key is not None:
+                    ws_payload["f0_up_key"] = self._settings.f0_up_key
+            elif self._settings.description:
                 ws_payload["description"] = self._settings.description
-
-            voice_str = self._settings.voice
-            if voice_str and voice_str != "custom":
-                ws_payload["speaker"] = voice_str
-            elif self._settings.speaker:
-                ws_payload["speaker"] = self._settings.speaker
-
-            if self._settings.f0_up_key is not None:
-                ws_payload["f0_up_key"] = self._settings.f0_up_key
 
         if self._settings.temperature is not None:
             ws_payload["temperature"] = self._settings.temperature
@@ -335,7 +412,7 @@ class RumikTTSService(TTSService):
 
     async def on_audio_context_interrupted(self, context_id: str) -> None:
         if context_id:
-            self._interrupted_contexts.add(context_id)
+            self._mark_interrupted(context_id)
             self._completed_contexts.discard(context_id)
             self._pending_utterance_counts.pop(context_id, None)
 
@@ -350,11 +427,20 @@ class RumikTTSService(TTSService):
                 self._synthesis_queue.put_nowait(item)
 
             if self._active_synthesis_context_id == context_id:
-                if self._persistent_ws and not getattr(self._persistent_ws, "closed", True):
+                if (
+                    self._utterance_in_flight
+                    and self._persistent_ws
+                    and not getattr(self._persistent_ws, "closed", True)
+                ):
+                    self._pending_cancels += 1
+                    self._cancelled_event.clear()
                     try:
                         await self._persistent_ws.send_str(json.dumps({"type": "cancel"}))
                     except Exception:
-                        pass
+                        self._pending_cancels = max(0, self._pending_cancels - 1)
+                        if self._pending_cancels == 0:
+                            self._cancelled_event.set()
+                        self._persistent_ws_broken = True
                 if self._current_queue is not None:
                     self._current_queue.put_nowait(None)
 
@@ -452,34 +538,54 @@ class RumikTTSService(TTSService):
         ws_payload = self._get_ws_payload(text, model)
 
         use_persistent = (
-            bool(self._settings.persistent_session) and not self._persistent_ws_broken
+            bool(self._settings.persistent_session) and not self._persistent_ws_fatal
         )
 
         if use_persistent:
-            if self._persistent_ws is None or getattr(self._persistent_ws, "closed", True):
-                for attempt in range(3):
+            if (
+                self._persistent_ws is not None
+                and not getattr(self._persistent_ws, "closed", True)
+                and not self._persistent_ws_broken
+            ):
+                # Ensure any prior barge-in cancellation completed before reusing this socket.
+                await self._wait_for_cancel_barrier()
+                if context_id in self._interrupted_contexts:
+                    return
+
+            if (
+                self._persistent_ws is None
+                or getattr(self._persistent_ws, "closed", True)
+                or self._persistent_ws_broken
+            ):
+                for attempt in range(self._RECONNECT_ATTEMPTS):
                     if context_id in self._interrupted_contexts:
                         return
-                    await self._connect_persistent_ws()
+                    await self._connect_persistent_ws(timeout_s=self._RECONNECT_TIMEOUT_S)
+                    if self._persistent_ws_fatal:
+                        break
                     if (
                         self._persistent_ws
                         and not getattr(self._persistent_ws, "closed", True)
                         and not self._persistent_ws_broken
                     ):
                         break
-                    wait = 0.5 * (2**attempt)
-                    logger.warning(
-                        f"Rumik persistent WS reconnect attempt {attempt + 1}/3 failed, retrying in {wait}s"
-                    )
-                    await asyncio.sleep(wait)
+                    if attempt < self._RECONNECT_ATTEMPTS - 1:
+                        wait = self._RECONNECT_BACKOFF_S * (2**attempt)
+                        logger.warning(
+                            f"Rumik persistent WS reconnect attempt {attempt + 1}/{self._RECONNECT_ATTEMPTS} "
+                            f"failed, retrying in {wait}s"
+                        )
+                        await asyncio.sleep(wait)
 
             if (
-                self._persistent_ws
+                not self._persistent_ws_fatal
+                and self._persistent_ws
                 and not getattr(self._persistent_ws, "closed", True)
                 and not self._persistent_ws_broken
             ):
                 queue: asyncio.Queue[bytes | None] = asyncio.Queue()
                 self._current_queue = queue
+                self._utterance_in_flight = True
                 got_audio = False
                 try:
                     await self.start_ttfb_metrics()
@@ -505,15 +611,25 @@ class RumikTTSService(TTSService):
                                 ),
                             )
                 except asyncio.CancelledError:
-                    if self._persistent_ws and not getattr(self._persistent_ws, "closed", True):
+                    if (
+                        self._utterance_in_flight
+                        and self._persistent_ws
+                        and not getattr(self._persistent_ws, "closed", True)
+                    ):
+                        self._pending_cancels += 1
+                        self._cancelled_event.clear()
                         try:
                             await self._persistent_ws.send_str(json.dumps({"type": "cancel"}))
                         except Exception:
-                            pass
+                            self._pending_cancels = max(0, self._pending_cancels - 1)
+                            if self._pending_cancels == 0:
+                                self._cancelled_event.set()
+                            self._persistent_ws_broken = True
                     raise
                 except Exception as e:
                     logger.warning(f"Persistent WS error, falling back to one-shot: {e}")
                     self._persistent_ws_broken = True
+                    self._utterance_in_flight = False
                     use_persistent = False
                 finally:
                     await self.stop_ttfb_metrics()
@@ -522,18 +638,29 @@ class RumikTTSService(TTSService):
                 if context_id in self._interrupted_contexts:
                     return
 
-                if not got_audio and self._persistent_ws_broken:
+                if not got_audio and self._persistent_ws_fatal:
                     err_msg = (
                         self._last_error
-                        or "Rumik TTS Error: Credits exhausted or WS connection failed."
+                        or "Rumik TTS Error: Credits exhausted or WS authentication failed."
                     )
-                    logger.warning(f"Persistent WS returned error without audio: {err_msg}")
+                    logger.warning(f"Persistent WS returned fatal error without audio: {err_msg}")
                     if self.audio_context_available(context_id):
                         await self.append_to_audio_context(context_id, ErrorFrame(error=err_msg))
                     return
 
-                if got_audio or not self._persistent_ws_broken:
+                if not got_audio and self._persistent_ws_broken:
+                    logger.warning("Persistent WS broke before delivering audio; falling back to one-shot")
+                    use_persistent = False
+                else:
                     return
+            elif self._persistent_ws_fatal:
+                err_msg = (
+                    self._last_error
+                    or "Rumik TTS Error: Credits exhausted or WS authentication failed."
+                )
+                if self.audio_context_available(context_id):
+                    await self.append_to_audio_context(context_id, ErrorFrame(error=err_msg))
+                return
             else:
                 logger.warning("Persistent WS unavailable, falling back to one-shot mode")
                 use_persistent = False
@@ -601,7 +728,9 @@ class RumikTTSService(TTSService):
         if self._synthesis_worker_task and not self._synthesis_worker_task.done():
             await self._synthesis_queue.put(None)
             try:
-                await asyncio.wait_for(self._synthesis_worker_task, timeout=20.0)
+                await asyncio.wait_for(
+                    self._synthesis_worker_task, timeout=self._STOP_DRAIN_TIMEOUT_S
+                )
             except TimeoutError:
                 logger.warning("Timed out waiting for Rumik synthesis worker on stop")
                 self._synthesis_worker_task.cancel()
@@ -636,6 +765,9 @@ class RumikTTSService(TTSService):
         self._synthesis_worker_task = None
 
         await self._close_persistent_ws()
+        self._interrupted_contexts.clear()
+        self._completed_contexts.clear()
+        self._pending_utterance_counts.clear()
         await super().cleanup()
         if self._owns_session and self._session and getattr(self._session, "closed", False) is not True:
             await self._session.close()
@@ -649,7 +781,7 @@ class RumikTTSService(TTSService):
         # Non-blocking background delivery when running inside a Pipecat pipeline
         # audio context: return None immediately so HeartbeatFrames are never blocked.
         if self._settings.persistent_session and self.audio_context_available(context_id):
-            self._interrupted_contexts.discard(context_id)
+            self._interrupted_contexts.pop(context_id, None)
             self._pending_utterance_counts[context_id] = (
                 self._pending_utterance_counts.get(context_id, 0) + 1
             )

@@ -173,6 +173,11 @@ services:
       # tunnel's URL at runtime instead (see api/utils/common.py).
       BACKEND_API_ENDPOINT: "${BACKEND_API_ENDPOINT:-}"
 
+      # Quick-tunnel metrics URL probed when BACKEND_API_ENDPOINT is non-public.
+      # Uses single-dash default so setting CLOUDFLARED_METRICS_URL= (empty) in
+      # .env stays empty and skips the lookup when the tunnel profile is off.
+      CLOUDFLARED_METRICS_URL: "${CLOUDFLARED_METRICS_URL-http://cloudflared:2000/metrics}"
+
       # Database configuration (using containerized postgres)
       DATABASE_URL: "postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/postgres"
 

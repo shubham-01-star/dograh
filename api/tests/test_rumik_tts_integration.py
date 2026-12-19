@@ -424,3 +424,118 @@ class TestRumikPipelineIntegration:
 
         assert heartbeat_timeouts == [], f"Unexpected heartbeat timeouts: {heartbeat_timeouts}"
         assert len(audio_frames) == 2, f"Expected 2 audio frames, got {len(audio_frames)}"
+
+    @pytest.mark.asyncio
+    async def test_cancel_barrier_discards_stale_audio_and_done(self):
+        service = RumikTTSService(api_key="rk_test", aiohttp_session=MagicMock())
+        service._pending_cancels = 1
+        service._cancelled_event.clear()
+
+        next_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+        service._current_queue = next_queue
+
+        stale_audio = MagicMock(type=aiohttp.WSMsgType.BINARY, data=b"stale_old_turn")
+        stale_cancel = MagicMock(type=aiohttp.WSMsgType.TEXT, data='{"type": "cancelled"}')
+        fresh_audio = MagicMock(type=aiohttp.WSMsgType.BINARY, data=b"fresh_new_turn")
+        fresh_done = MagicMock(type=aiohttp.WSMsgType.TEXT, data='{"type": "done"}')
+
+        mock_ws = AsyncMock()
+        mock_ws.__aiter__.return_value = [stale_audio, stale_cancel, fresh_audio, fresh_done]
+        service._persistent_ws = mock_ws
+
+        await service._receive_loop()
+
+        received = []
+        while not next_queue.empty():
+            received.append(next_queue.get_nowait())
+
+        assert b"stale_old_turn" not in received
+        # fresh_done pushes None, and finally pushes a wake-up None when the mock stream exits.
+        assert received[:2] == [b"fresh_new_turn", None]
+        assert service._cancelled_event.is_set()
+
+    @pytest.mark.asyncio
+    async def test_idle_timeout_is_transient_and_allows_reconnect(self):
+        timeout_msg = MagicMock(type=aiohttp.WSMsgType.TEXT, data='{"type": "timeout"}')
+        mock_ws = AsyncMock()
+        mock_ws.__aiter__.return_value = [timeout_msg]
+
+        service = RumikTTSService(api_key="rk_test", aiohttp_session=MagicMock())
+        service._persistent_ws = mock_ws
+        service._current_queue = asyncio.Queue()
+
+        await service._receive_loop()
+
+        assert service._persistent_ws_broken is True
+        assert service._persistent_ws_fatal is False
+
+    @pytest.mark.asyncio
+    async def test_credit_error_marks_persistent_ws_fatal(self):
+        err_msg = MagicMock(
+            type=aiohttp.WSMsgType.TEXT,
+            data='{"error": true, "code": "insufficient_credits", "message": "No credits"}',
+        )
+        mock_ws = AsyncMock()
+        mock_ws.__aiter__.return_value = [err_msg]
+
+        service = RumikTTSService(api_key="rk_test", aiohttp_session=MagicMock())
+        service._persistent_ws = mock_ws
+        service._current_queue = asyncio.Queue()
+
+        await service._receive_loop()
+
+        assert service._persistent_ws_broken is True
+        assert service._persistent_ws_fatal is True
+        assert "Credits exhausted" in (service._last_error or "")
+
+    @pytest.mark.asyncio
+    async def test_cancel_barrier_timeout_closes_ws_for_clean_reconnect(self):
+        service = RumikTTSService(api_key="rk_test", aiohttp_session=MagicMock())
+        service._CANCEL_WAIT_TIMEOUT_S = 0.05
+        service._pending_cancels = 1
+        service._cancelled_event.clear()
+        service._close_persistent_ws = AsyncMock()
+
+        ok = await service._wait_for_cancel_barrier()
+
+        assert ok is False
+        assert service._persistent_ws_broken is True
+        assert service._pending_cancels == 0
+        assert service._cancelled_event.is_set()
+        service._close_persistent_ws.assert_awaited_once()
+
+    def test_mulberry_payload_omits_description_when_speaker_selected(self):
+        service = RumikTTSService(
+            api_key="rk_test",
+            settings=RumikTTSSettings(
+                model="mulberry",
+                voice="siya",
+                description="should be omitted",
+                f0_up_key=2,
+            ),
+        )
+        payload = service._get_ws_payload("Namaste", "mulberry")
+        assert payload["speaker"] == "siya"
+        assert payload["f0_up_key"] == 2
+        assert "description" not in payload
+
+    def test_mulberry_payload_keeps_description_for_custom_voice(self):
+        service = RumikTTSService(
+            api_key="rk_test",
+            settings=RumikTTSSettings(
+                model="mulberry",
+                voice="custom",
+                description="warm conversational female voice",
+                f0_up_key=1,
+            ),
+        )
+        payload = service._get_ws_payload("Namaste", "mulberry")
+        assert payload["description"] == "warm conversational female voice"
+        assert "speaker" not in payload
+        assert "f0_up_key" not in payload
+
+    def test_persistent_reconnect_uses_short_retry_and_respects_fatal_stop(self):
+        service = RumikTTSService(api_key="rk_test", aiohttp_session=MagicMock())
+        assert service._RECONNECT_ATTEMPTS == 2
+        assert service._RECONNECT_TIMEOUT_S <= 5.0
+        assert service._RECONNECT_BACKOFF_S <= 0.5
