@@ -2128,7 +2128,7 @@ class RumikTTSConfiguration(BaseTTSConfiguration):
     )
     description: str | None = Field(
         default=None,
-        description="Natural-language description to steer the voice (mulberry model only). Omit when using preset speaker.",
+        description="Natural-language description to steer the voice (mulberry model only). Always send alongside preset speaker; a concise default is used if left blank.",
         json_schema_extra={"hidden_for_models": ["muga"]},
     )
     speaker: str | None = Field(

@@ -118,12 +118,33 @@ async def confirm_email_connect(
 
 
 async def get_dograh_account_status(organization_id: int) -> DograhAccountStatus:
-    """Whether the organization has a Dograh key that MPS still accepts.
+    """Report connected when the org has its own active OpenAI provider or a Dograh key.
 
-    Checks the same key the agent builder and other Dograh features run on.
-    When MPS cannot be reached the key is reported as connected: offering to
-    connect again would not help, and the feature reports the outage itself.
+    Self-hosted builder runs directly against the org's own OpenAI connection,
+    so no Dograh cloud registration or outbound MPS check is required.
     """
+    from sqlalchemy import text
+
+    from api.db import db_client
+
+    async with db_client.async_session() as session:
+        result = await session.execute(
+            text(
+                """
+                SELECT credentials
+                FROM provider_connections
+                WHERE organization_id = :org_id
+                  AND provider = 'openai'
+                  AND is_active = true
+                LIMIT 1
+                """
+            ),
+            {"org_id": organization_id},
+        )
+        row = result.fetchone()
+        if row and isinstance(row[0], dict) and str(row[0].get("api_key") or "").strip():
+            return DograhAccountStatus(status="connected")
+
     service_key = await mps_service_key_client.find_runtime_service_key(organization_id)
     if not service_key:
         return DograhAccountStatus(status="missing")

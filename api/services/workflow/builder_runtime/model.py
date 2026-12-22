@@ -70,25 +70,117 @@ def builder_requires_dograh_message() -> str:
     )
 
 
+async def _resolve_builder_openai_provider(organization_id: int) -> tuple[str, str, str]:
+    """Resolve (base_url, api_key, model_name) from the org's own OpenAI connection."""
+    from sqlalchemy import text
+
+    from api.db import db_client
+
+    async with db_client.async_session() as session:
+        result = await session.execute(
+            text(
+                """
+                SELECT uuid, credentials, connection_settings
+                FROM provider_connections
+                WHERE organization_id = :org_id
+                  AND provider = 'openai'
+                  AND is_active = true
+                ORDER BY id
+                LIMIT 1
+                """
+            ),
+            {"org_id": organization_id},
+        )
+        row = result.fetchone()
+        if not row:
+            raise HTTPException(
+                400,
+                "Agent builder requires an active OpenAI provider connection. Add one on the Provider Connections page.",
+            )
+        conn_uuid, creds, settings = row
+        api_key = ""
+        if isinstance(creds, dict):
+            raw_key = creds.get("api_key")
+            if isinstance(raw_key, str):
+                api_key = raw_key.strip()
+        if not api_key:
+            raise HTTPException(
+                400,
+                "The active OpenAI provider connection is missing an API key.",
+            )
+        base_url = "https://api.openai.com/v1"
+        if isinstance(settings, dict) and settings.get("base_url"):
+            base_url = str(settings["base_url"]).rstrip("/")
+
+        model_name = "gpt-4.1"
+        cfg_res = await session.execute(
+            text(
+                """
+                SELECT configuration
+                FROM model_configurations
+                WHERE organization_id = :org_id
+                  AND is_active = true
+                ORDER BY id
+                LIMIT 5
+                """
+            ),
+            {"org_id": organization_id},
+        )
+        for (cfg,) in cfg_res.fetchall():
+            if not isinstance(cfg, dict):
+                continue
+            llm_cfg = cfg.get("llm") or {}
+            if llm_cfg.get("provider_connection_uuid") == conn_uuid:
+                candidate = (llm_cfg.get("settings") or {}).get("model")
+                if isinstance(candidate, str) and candidate.strip():
+                    model_name = candidate.strip()
+                    break
+
+    return base_url, api_key, model_name
+
+
 async def builder_service_key(organization_id: int) -> str:
-    """The Dograh key the builder runs on: the one Dograh's other features use.
-
-    The builder's own model calls are a Dograh service, so they do not depend
-    on which providers the organization's agents are configured to use.
-    """
-    service_key = await mps_service_key_client.find_runtime_service_key(organization_id)
-    if not service_key or not service_key.strip():
-        raise HTTPException(400, builder_requires_dograh_message())
-    return service_key.strip()
+    """Resolve the org's own OpenAI API key for the agent builder (self-hosted)."""
+    _, api_key, _ = await _resolve_builder_openai_provider(organization_id)
+    return api_key
 
 
-async def _completion_with_retry(**kwargs):
+async def _completion_with_retry(
+    *,
+    base_url: str,
+    api_key: str,
+    model_name: str,
+    messages: list[dict],
+    max_tokens: int,
+    tools: list[dict] | None = None,
+    tool_choice: str | dict | None = None,
+):
+    """Call OpenAI Chat Completions directly using the org's configured provider key."""
+    payload: dict = {
+        "model": model_name,
+        "messages": messages,
+        "max_completion_tokens": min(max_tokens, 16384),
+    }
+    if tools:
+        payload["tools"] = tools
+        if model_name.startswith(("gpt-5", "gpt-6")):
+            payload["reasoning_effort"] = "none"
+    if tool_choice is not None:
+        payload["tool_choice"] = tool_choice
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    endpoint = f"{base_url.rstrip('/')}/chat/completions"
+
     # Only inference is retried here; tool mutations have separate durable receipts.
     for attempt in range(3):
         try:
-            return await mps_service_key_client.create_agent_builder_completion(
-                **kwargs
-            )
+            async with httpx.AsyncClient(timeout=httpx.Timeout(290, connect=10)) as client:
+                response = await client.post(endpoint, headers=headers, json=payload)
+                response.raise_for_status()
+                return response.json()
         except (httpx.HTTPError, MPSUnavailableError) as exc:
             status = extract_http_status(exc)
             transient = isinstance(exc, httpx.TransportError) or status in {
@@ -127,48 +219,26 @@ class BuilderChatModel(BaseChatModel):
         raise NotImplementedError("The builder uses async model calls")
 
     async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
-        # Resolve on inference, so configuration changes apply to resumed sessions
-        # and credentials never enter the model's serialized fields/checkpoints.
-        api_key = await builder_service_key(self.organization_id)
+        # Resolve on inference from the org's own active OpenAI provider connection.
+        base_url, api_key, model_name = await _resolve_builder_openai_provider(
+            self.organization_id
+        )
         wire = convert_to_openai_messages(messages)
         for original, converted in zip(messages, wire):
             if original.type == "ai":
-                # Preserve provider reasoning/tool metadata across tool turns.
-                converted.update(original.additional_kwargs.get("mps_message", {}))
-        if BUILDER_PROMPT_CACHE_ENABLED and not is_prompt_cache_disabled():
-            mark_cache_boundaries(wire)
+                # Preserve tool_calls metadata across tool turns without non-OpenAI fields.
+                saved = original.additional_kwargs.get("mps_message", {})
+                if isinstance(saved, dict) and saved.get("tool_calls"):
+                    converted["tool_calls"] = saved["tool_calls"]
         try:
             response = await _completion_with_retry(
-                service_key=api_key,
+                base_url=base_url,
+                api_key=api_key,
+                model_name=model_name,
                 messages=wire,
-                # Reasoning models (gpt-5, o-series, R1, …) count their
-                # reasoning tokens against this budget, so a small cap starves
-                # the actual tool-call output and truncates its JSON arguments
-                # mid-string. Give enough headroom for reasoning + the full
-                # tool call (e.g. a complete @dograh/sdk workflow in
-                # propose_workflow's args).
                 max_tokens=self.max_output_tokens,
                 tools=kwargs.get("tools"),
                 tool_choice=kwargs.get("tool_choice"),
-                metadata={
-                    **builder_trace_metadata(),
-                    "usage_context": BUILDER_USAGE_CONTEXT,
-                    **(
-                        {"builder_stage": kwargs["authoring_stage"]}
-                        if kwargs.get("authoring_stage")
-                        else {}
-                    ),
-                    # Which specialist's prompt and tools this call was made with.
-                    **(
-                        {"builder_holder": kwargs["holder"]}
-                        if kwargs.get("holder")
-                        else {}
-                    ),
-                    # Identifiers for tracing only, never authorization.
-                    "source": BUILDER_USAGE_CONTEXT,
-                    "dograh_organization_id": str(self.organization_id),
-                    "dograh_user_id": self.user_id,
-                },
             )
         except (httpx.HTTPError, MPSUnavailableError) as exc:
             failure = classify_builder_failure(exc)
@@ -231,7 +301,7 @@ class BuilderChatModel(BaseChatModel):
         extras = {
             k: v
             for k, v in raw.items()
-            if k not in ("role", "content") and v is not None
+            if k in ("tool_calls", "refusal") and v is not None
         }
         message = AIMessage(
             content=raw.get("content") or "",

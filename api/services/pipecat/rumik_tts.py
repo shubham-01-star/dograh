@@ -355,12 +355,25 @@ class RumikTTSService(TTSService):
                 else (speaker_str or None)
             )
             if selected_speaker:
-                # Omit description when using a preset speaker (per Rumik schema contract).
                 ws_payload["speaker"] = selected_speaker
                 if self._settings.f0_up_key is not None:
                     ws_payload["f0_up_key"] = self._settings.f0_up_key
-            elif self._settings.description:
-                ws_payload["description"] = self._settings.description
+
+            # Per Rumik docs (mulberry.md / streaming.md / pipecat.md), always send
+            # `description` alongside `speaker`; omitting it causes fallback/EOS bugs.
+            desc_str = (self._settings.description or "").strip()
+            if desc_str:
+                ws_payload["description"] = desc_str
+            else:
+                gender = (
+                    "male"
+                    if selected_speaker
+                    and selected_speaker.lower() in {"lucas", "noah", "theo", "adam"}
+                    else "female"
+                )
+                ws_payload["description"] = (
+                    f"warm {gender} hindi voice, smooth timbre, conversational pacing"
+                )
 
         if self._settings.temperature is not None:
             ws_payload["temperature"] = self._settings.temperature
